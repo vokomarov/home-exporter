@@ -11,7 +11,7 @@ IMAGE_RELEASE=$(REPO):$(RELEASE_VERSION)
 IMAGE_DEV=$(REPO):dev
 IMAGE_LATEST=$(REPO):latest
 
-.PHONY: run build tag push start stop deploy
+.PHONY: run build tag push start stop
 
 run:
 	go run main.go
@@ -26,9 +26,6 @@ tag:
 push:
 	docker push $(IMAGE_RELEASE)
 	docker push $(IMAGE_LATEST)
-
-deploy:
-	kubectl apply -f deploy/deployment.yml
 
 start:
 	docker run \

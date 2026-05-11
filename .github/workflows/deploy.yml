@@ -1,0 +1,21 @@
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag to deploy — leave blank to auto-resolve from git ref'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    uses: cash-track/.github/.github/workflows/deploy.yml@main
+    with:
+      service: home-exporter
+      tag: ${{ inputs.tag }}
+    secrets:
+      TS_AUTH_KEY: ${{ secrets.TS_AUTH_KEY }}
