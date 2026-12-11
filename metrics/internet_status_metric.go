@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/vokomarov/home-exporter/config"
@@ -13,18 +14,33 @@ import (
 const MessageUp = `🟢 Internet back online in home %s`
 const MessageDown = `🔴 Internet is offline in home %s`
 
+// Port used when control hosts are probed over TCP (DNS resolvers accept TCP on 53).
+const defaultControlTcpPort = "53"
+
+var defaultControlHosts = []string{"1.1.1.1", "8.8.8.8"}
+
 type InternetStatusMetric struct {
-	lastStatus  InternetStatus
-	stop        bool
-	name        string
-	host        string
-	port        string
-	method      string
-	retries     int
-	timeout     time.Duration
-	interval    time.Duration
-	tgChatId    int64
-	retryAmount int
+	lastStatus   InternetStatus
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	name         string
+	host         string
+	port         string
+	method       string
+	retries      int
+	timeout      time.Duration
+	interval     time.Duration
+	tgChatId     int64
+	retryAmount  int
+	controlHosts []string
+	controlPort  string
+	unknown      bool
+	notifier     *notifier
+
+	// Overridable in tests.
+	pingHome    func() InternetStatus
+	pingControl func(host string) error
+	notify      func(up bool)
 }
 
 func NewInternetStatusMetric(config config.Home) *InternetStatusMetric {
@@ -32,57 +48,134 @@ func NewInternetStatusMetric(config config.Home) *InternetStatusMetric {
 		return nil
 	}
 
-	metric := InternetStatusMetric{
-		name:     config.Name,
-		host:     config.InternetStatus.Host,
-		port:     config.InternetStatus.Port,
-		method:   config.InternetStatus.Method,
-		retries:  config.InternetStatus.Retries,
-		timeout:  time.Duration(config.InternetStatus.Timeout) * time.Second,
-		interval: time.Duration(config.InternetStatus.Interval) * time.Second,
-		tgChatId: config.TelegramChatId,
+	metric := &InternetStatusMetric{
+		name:         config.Name,
+		host:         config.InternetStatus.Host,
+		port:         config.InternetStatus.Port,
+		method:       config.InternetStatus.Method,
+		retries:      config.InternetStatus.Retries,
+		timeout:      time.Duration(config.InternetStatus.Timeout) * time.Second,
+		interval:     time.Duration(config.InternetStatus.Interval) * time.Second,
+		tgChatId:     config.TelegramChatId,
+		controlHosts: config.InternetStatus.ControlHosts,
+		controlPort:  defaultControlTcpPort,
+		stopCh:       make(chan struct{}),
 		lastStatus: InternetStatus{
 			status: true,
 		},
 	}
 
-	return &metric
+	if len(metric.controlHosts) == 0 {
+		metric.controlHosts = defaultControlHosts
+	}
+
+	metric.pingHome = metric.ping
+	metric.pingControl = metric.pingControlHost
+	metric.notifier = newNotifier(metric.telegramMessage, metric.log)
+	metric.notify = metric.notifier.Notify
+
+	return metric
 }
 
 func (m *InternetStatusMetric) Run() {
-	m.log("Launching for %s://%s:%s [interval: %s] [timeout: %s] [retries: %d]", m.method, m.host, m.port, m.interval, m.timeout, m.retries)
+	m.log("Launching for %s://%s:%s [interval: %s] [timeout: %s] [retries: %d] [control: %v]", m.method, m.host, m.port, m.interval, m.timeout, m.retries, m.controlHosts)
+
+	// Any exit path stops the notifier goroutine.
+	defer m.stopOnce.Do(func() { close(m.stopCh) })
+
+	go m.notifier.Run(m.stopCh)
 
 	for {
-		if m.stop {
+		select {
+		case <-m.stopCh:
 			m.log("Stop signal received")
-			break
+			return
+		default:
 		}
 
-		actualStatus := m.ping()
-		statusChanged := m.lastStatus.String() != actualStatus.String()
-
-		if statusChanged && m.retries == 0 || statusChanged && (actualStatus.IsUp() || m.retryAmount >= m.retries) {
-			m.statusChange(actualStatus)
-		} else if statusChanged && m.retries > 0 {
-			m.statusChangeRetry(actualStatus)
-		} else {
-			m.retryAmount = 0
-		}
+		m.step()
 
 		if err := m.trackMetric(); err != nil {
 			m.log("Unable to track metric, stopping: %v", err)
-			break
+			return
 		}
 
-		time.Sleep(m.interval)
+		select {
+		case <-m.stopCh:
+			m.log("Stop signal received")
+			return
+		case <-time.After(m.interval):
+		}
 	}
+}
+
+// step runs one probe round. A failed home probe counts toward DOWN only when
+// a control host answers; otherwise the probe's own network is broken and the round is inconclusive.
+func (m *InternetStatusMetric) step() {
+	actual := m.pingHome()
+
+	if actual.IsUp() == m.lastStatus.IsUp() {
+		m.setUnknown(false, nil)
+		m.retryAmount = 0
+		return
+	}
+
+	if actual.IsUp() {
+		m.setUnknown(false, nil)
+		m.statusChange(actual)
+		return
+	}
+
+	if !m.controlUp() {
+		m.setUnknown(true, actual.Error())
+		m.retryAmount = 0
+		return
+	}
+	m.setUnknown(false, nil)
+
+	if m.retryAmount >= m.retries {
+		m.statusChange(actual)
+		return
+	}
+
+	m.statusChangeRetry(actual)
+}
+
+func (m *InternetStatusMetric) setUnknown(unknown bool, err error) {
+	if unknown == m.unknown {
+		return
+	}
+	m.unknown = unknown
+
+	if unknown {
+		m.log("Control hosts unreachable, probe network is down; status UNKNOWN, skipping: %v", err)
+	} else {
+		m.log("Probe network recovered")
+	}
+}
+
+// controlUp reports whether any control host answers.
+func (m *InternetStatusMetric) controlUp() bool {
+	results := make(chan error, len(m.controlHosts))
+	for _, host := range m.controlHosts {
+		go func(host string) { results <- m.pingControl(host) }(host)
+	}
+
+	up := false
+	for range m.controlHosts {
+		if <-results == nil {
+			up = true
+		}
+	}
+
+	return up
 }
 
 func (m *InternetStatusMetric) statusChange(actualStatus InternetStatus) {
 	m.log("Detected status change %s => %s", m.lastStatus.String(), actualStatus.String())
 
-	if err := m.telegramMessage(actualStatus); err != nil {
-		m.log("Unable to send telegram bot message: %v", err)
+	if m.tgChatId != 0 {
+		m.notify(actualStatus.IsUp())
 	}
 
 	m.lastStatus = actualStatus
@@ -115,7 +208,7 @@ func (m *InternetStatusMetric) trackMetric() error {
 }
 
 func (m *InternetStatusMetric) Stop() {
-	m.stop = true
+	m.stopOnce.Do(func() { close(m.stopCh) })
 	m.log("Sending stop signal")
 }
 
@@ -135,22 +228,29 @@ func (m *InternetStatusMetric) ping() InternetStatus {
 	}
 }
 
-func (m *InternetStatusMetric) telegramMessage(actualStatus InternetStatus) error {
-	if m.tgChatId == 0 {
-		return nil
+// pingControlHost probes a control host with the same method as the home probe.
+func (m *InternetStatusMetric) pingControlHost(host string) error {
+	var err error
+	if m.method == "icmp" {
+		_, err = m.pingIcmp(host, m.timeout)
+	} else {
+		_, err = m.pingTcp(host, m.controlPort, m.timeout)
 	}
 
-	var message string
+	return err
+}
 
-	if actualStatus.IsUp() {
+func (m *InternetStatusMetric) telegramMessage(up bool) error {
+	message := fmt.Sprintf(MessageDown, m.name)
+	if up {
 		message = fmt.Sprintf(MessageUp, m.name)
-	} else {
-		message = fmt.Sprintf(MessageDown, m.name)
 	}
 
 	if err := telegram.Bot.Send(message, m.tgChatId); err != nil {
 		return fmt.Errorf("sending status change telegram message: %w", err)
 	}
+
+	m.log("Telegram message sent: %s", message)
 
 	return nil
 }
