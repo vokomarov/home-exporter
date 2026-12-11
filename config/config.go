@@ -32,6 +32,8 @@ type InternetStatus struct {
 	Retries  int    `yaml:"retries"`
 	Timeout  int    `yaml:"timeout"`  // in seconds
 	Interval int    `yaml:"interval"` // in seconds
+	// ControlHosts are pinged when the home probe fails; if none answer, the probe's own network is broken.
+	ControlHosts []string `yaml:"controlHosts"`
 }
 
 func Load() error {

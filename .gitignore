@@ -16,3 +16,4 @@ vendor/
 /config.yml
 deploy/config.yml
 deploy/secret.yml
+/home_exporter

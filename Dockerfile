@@ -1,4 +1,4 @@
-FROM golang:1.19-alpine AS build
+FROM golang:1.27-alpine AS build
 
 RUN apk add --no-cache git
 
@@ -14,7 +14,7 @@ COPY . .
 RUN go build -o /app/home-exporter .
 
 
-FROM alpine:3.9
+FROM alpine:3.25
 
 RUN apk add ca-certificates
 
